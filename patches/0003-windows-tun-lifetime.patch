@@ -1,0 +1,596 @@
+diff --git a/client/core/protocols/xrayProtocol.cpp b/client/core/protocols/xrayProtocol.cpp
+index 6106382..6ebbc3f 100644
+--- a/client/core/protocols/xrayProtocol.cpp
++++ b/client/core/protocols/xrayProtocol.cpp
+@@ -12,6 +12,7 @@
+ #include <QCryptographicHash>
+ #include <QJsonDocument>
+ #include <QTimer>
++#include <QUuid>
+ #include <QJsonObject>
+ #include <QNetworkInterface>
+ #include <QtCore/qlogging.h>
+@@ -21,9 +22,9 @@
+ #include <exception>
+ 
+ #ifdef Q_OS_MACOS
+-static const QString tunName = "utun22";
+-#else
+-static const QString tunName = "tun2";
++static const QString m_tunName = "utun22";
++#elif !defined(Q_OS_WIN)
++static const QString m_tunName = "tun2";
+ #endif
+ 
+ XrayProtocol::XrayProtocol(const QJsonObject &configuration, QObject *parent) : VpnProtocol(configuration, parent)
+@@ -99,8 +100,15 @@ ErrorCode XrayProtocol::start()
+                     qCritical() << "Failed to start xray";
+                     return ErrorCode::XrayExecutableCrashed;
+                 }
+-                m_xrayToken = xrayStart.returnValue();
+-                return startTun2Socks();
++                const auto token = xrayStart.returnValue();
++                m_xrayToken = token;
++                const auto result = startTun2Socks();
++                if (result != ErrorCode::NoError && m_xrayToken == token) {
++                    auto stopped = iface->xrayStopOwned(token);
++                    if (stopped.waitForFinished() && stopped.returnValue() && m_xrayToken == token)
++                        m_xrayToken = 0;
++                }
++                return result;
+             },
+             []() { return ErrorCode::AmneziaServiceConnectionFailed; });
+ }
+@@ -111,6 +119,8 @@ void XrayProtocol::stop()
+         return;
+     }
+ 
++    ++m_tunGeneration;
++    m_tun2socksRetryCount = 0;
+     qDebug() << "XrayProtocol::stop()";
+ 
+     IpcClient::withInterface([this](QSharedPointer<IpcInterfaceReplica> iface) {
+@@ -126,7 +136,7 @@ void XrayProtocol::stop()
+         if (!restoreResolvers.waitForFinished() || !restoreResolvers.returnValue())
+             qWarning() << "Failed to restore resolvers";
+ 
+-        auto deleteTun = iface->deleteTun(tunName);
++        auto deleteTun = iface->deleteTun(m_tunName);
+         if (!deleteTun.waitForFinished() || !deleteTun.returnValue())
+             qWarning() << "Failed to delete tun";
+ 
+@@ -161,20 +171,28 @@ void XrayProtocol::stop()
+ 
+ ErrorCode XrayProtocol::startTun2Socks()
+ {
+-    m_tun2socksProcess = IpcClient::CreatePrivilegedProcess();
+-    if (!m_tun2socksProcess->waitForSource()) {
++    const auto generation = ++m_tunGeneration;
++    m_settingUpTun = false;
++    auto process = IpcClient::CreatePrivilegedProcess();
++    if (!process || !process->isReplicaValid() || generation != m_tunGeneration || m_stopped) {
+         return ErrorCode::AmneziaServiceConnectionFailed;
+     }
+ 
++    m_tun2socksProcess = process;
++#ifdef Q_OS_WIN
++    // A surviving Wintun device can retain the previous alias across Fast
++    // Startup. Never configure the old adapter when Windows renames a new one.
++    m_tunName = QStringLiteral("tun2-") + QUuid::createUuid().toString(QUuid::Id128).left(16);
++#endif
+     const QString proxyUrl = QString("socks5://%1:%2@127.0.0.1:%3").arg(m_socksUser, m_socksPassword, QString::number(m_socksPort));
+ 
+     m_tun2socksProcess->setProgram(PermittedProcess::Tun2Socks);
+-    m_tun2socksProcess->setArguments({ "-device", QString("tun://%1").arg(tunName), "-proxy", proxyUrl });
++    m_tun2socksProcess->setArguments({ "-device", QString("tun://%1").arg(m_tunName), "-proxy", proxyUrl });
+ 
+     connect(
+             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::readyReadStandardError, this, 
+-            [this]() {
+-                if (!m_tun2socksProcess) {
++            [this, generation]() {
++                if (generation != m_tunGeneration || !m_tun2socksProcess) {
+                     return;
+                 }
+ 
+@@ -184,15 +202,21 @@ ErrorCode XrayProtocol::startTun2Socks()
+                     return;
+                 }
+ 
++                if (generation != m_tunGeneration)
++                    return;
+                 const QString line = readAllStandardError.returnValue();
+ 
+-                if (!line.contains("[TCP]") && !line.contains("[UDP]"))
+-                    qDebug() << "[tun2socks]:" << line;
+-
++                // Do not log the SOCKS URL from the helper's startup banner.
+                 if (line.contains("[STACK] tun://") && line.contains("<-> socks5://")) {
+-                    disconnect(m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::readyReadStandardOutput, this, nullptr);
+-
+-                    if (ErrorCode res = setupRouting(); res != ErrorCode::NoError) {
++                    if (isConnected() || m_settingUpTun)
++                        return;
++
++                    m_settingUpTun = true;
++                    const auto res = setupRouting();
++                    if (generation != m_tunGeneration)
++                        return;
++                    m_settingUpTun = false;
++                    if (res != ErrorCode::NoError) {
+                         stop();
+                         setLastError(res);
+                     } else {
+@@ -204,7 +228,9 @@ ErrorCode XrayProtocol::startTun2Socks()
+ 
+     connect(
+             m_tun2socksProcess.data(), &IpcProcessInterfaceReplica::finished, this,
+-            [this](int exitCode, QProcess::ExitStatus exitStatus) {
++            [this, generation](int exitCode, QProcess::ExitStatus exitStatus) {
++                if (generation != m_tunGeneration)
++                    return;
+                 // Check stdout for "resource busy" — the TUN device was not yet released
+                 // by the previous tun2socks instance. Retry after a short delay.
+                 bool resourceBusy = false;
+@@ -215,13 +241,17 @@ ErrorCode XrayProtocol::startTun2Socks()
+                     }
+                 }
+ 
++                if (generation != m_tunGeneration)
++                    return;
+                 if (resourceBusy && m_tun2socksRetryCount < maxTun2SocksRetries) {
+                     m_tun2socksRetryCount++;
+                     qWarning() << QString("Tun2socks: TUN resource busy, retrying (%1/%2) in %3ms...")
+                                       .arg(m_tun2socksRetryCount)
+                                       .arg(maxTun2SocksRetries)
+                                       .arg(tun2socksRetryDelayMs);
+-                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this]() {
++                    QTimer::singleShot(tun2socksRetryDelayMs, this, [this, generation]() {
++                        if (generation != m_tunGeneration || m_stopped)
++                            return;
+                         if (ErrorCode err = startTun2Socks(); err != ErrorCode::NoError) {
+                             stop();
+                             setLastError(err);
+@@ -242,49 +272,79 @@ ErrorCode XrayProtocol::startTun2Socks()
+             },
+             Qt::QueuedConnection);
+ 
+-    m_tun2socksProcess->start();
++    connect(process.data(), &IpcProcessInterfaceReplica::errorOccurred, this,
++            [this, generation](QProcess::ProcessError error) {
++                if (generation == m_tunGeneration && error == QProcess::FailedToStart) {
++                    stop();
++                    setLastError(ErrorCode::Tun2SockExecutableCrashed);
++                }
++            }, Qt::QueuedConnection);
++#ifdef Q_OS_WIN
++    connect(process.data(), &QRemoteObjectReplica::stateChanged, this,
++            [this, generation](QRemoteObjectReplica::State state) {
++                if (generation == m_tunGeneration && state != QRemoteObjectReplica::Valid) {
++                    stop();
++                    setLastError(ErrorCode::AmneziaServiceConnectionFailed);
++                }
++            }, Qt::QueuedConnection);
++#endif
++    process->start();
+     return ErrorCode::NoError;
+ }
+ 
+ ErrorCode XrayProtocol::setupRouting()
+ {
+     return IpcClient::withInterface(
+-            [this](QSharedPointer<IpcInterfaceReplica> iface) -> ErrorCode {
++            [this, generation = m_tunGeneration](QSharedPointer<IpcInterfaceReplica> iface) -> ErrorCode {
++                if (generation != m_tunGeneration)
++                    return ErrorCode::AmneziaServiceConnectionFailed;
+ #ifdef Q_OS_WIN
+                 const int inetAdapterIndex = NetworkUtilities::AdapterIndexTo(QHostAddress(m_remoteAddress));
+ #endif
+-                auto createTun = iface->createTun(tunName, amnezia::protocols::xray::defaultLocalAddr);
+-                if (!createTun.waitForFinished() || !createTun.returnValue()) {
++                auto createTun = iface->createTun(m_tunName, amnezia::protocols::xray::defaultLocalAddr);
++                if (!createTun.waitForFinished() || generation != m_tunGeneration || !createTun.returnValue()) {
+                     qCritical() << "Failed to assign IP address for TUN";
+                     return ErrorCode::InternalError;
+                 }
+ 
+-                auto updateResolvers = iface->updateResolvers(tunName, m_dnsServers);
+-                if (!updateResolvers.waitForFinished() || !updateResolvers.returnValue()) {
+-                    qCritical() << "Failed to set DNS resolvers for TUN";
+-                    return ErrorCode::InternalError;
+-                }
+-
+ #ifdef Q_OS_WIN
+                 int vpnAdapterIndex = -1;
+-                QList<QNetworkInterface> netInterfaces = QNetworkInterface::allInterfaces();
+-                for (auto &netInterface : netInterfaces) {
+-                    for (auto &address : netInterface.addressEntries()) {
+-                        if (m_vpnLocalAddress == address.ip().toString())
+-                            vpnAdapterIndex = netInterface.index();
++                const auto interfaces = QNetworkInterface::allInterfaces();
++                for (const auto &netInterface : interfaces) {
++                    for (const auto &address : netInterface.addressEntries()) {
++                        if (m_vpnLocalAddress != address.ip().toString())
++                            continue;
++                        // Do not silently select a leftover or unrelated interface
++                        // by IP. DNS, routes and WFP must target the same adapter.
++                        if (netInterface.humanReadableName() != m_tunName ||
++                            !netInterface.flags().testFlag(QNetworkInterface::IsUp)) {
++                            qCritical() << "Windows TUN address is ambiguous";
++                            return ErrorCode::InternalError;
++                        }
++                        vpnAdapterIndex = netInterface.index();
+                     }
+                 }
++                if (vpnAdapterIndex <= 0 || inetAdapterIndex <= 0 || vpnAdapterIndex == inetAdapterIndex) {
++                    qCritical() << "Windows TUN adapter or uplink not ready";
++                    return ErrorCode::InternalError;
++                }
+ #else
+                 static const int vpnAdapterIndex = 0;
+ #endif
++                auto updateResolvers = iface->updateResolvers(m_tunName, m_dnsServers);
++                if (!updateResolvers.waitForFinished() || generation != m_tunGeneration || !updateResolvers.returnValue()) {
++                    qCritical() << "Failed to set DNS resolvers for TUN";
++                    return ErrorCode::InternalError;
++                }
++
+                 const bool killSwitchEnabled = QVariant(m_rawConfig.value(configKey::killSwitchOption).toString()).toBool();
+                 if (killSwitchEnabled) {
+                     if (vpnAdapterIndex != -1) {
+                         QJsonObject config = m_rawConfig;
+                         config.insert("vpnServer", m_remoteAddress);
+ 
+-                        auto enableKillSwitch = IpcClient::Interface()->enableKillSwitch(config, vpnAdapterIndex);
+-                        if (!enableKillSwitch.waitForFinished() || !enableKillSwitch.returnValue()) {
++                        auto enableKillSwitch = iface->enableKillSwitch(config, vpnAdapterIndex);
++                        if (!enableKillSwitch.waitForFinished() || generation != m_tunGeneration || !enableKillSwitch.returnValue()) {
+                             qCritical() << "Failed to enable killswitch";
+                             return ErrorCode::InternalError;
+                         }
+@@ -297,14 +357,14 @@ ErrorCode XrayProtocol::setupRouting()
+                                                          "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1" };
+ 
+                     auto routeAddList = iface->routeAddList(m_vpnGateway, subnets);
+-                    if (!routeAddList.waitForFinished() || routeAddList.returnValue() != subnets.count()) {
++                    if (!routeAddList.waitForFinished() || generation != m_tunGeneration || routeAddList.returnValue() != subnets.count()) {
+                         qCritical() << "Failed to set routes for TUN";
+                         return ErrorCode::InternalError;
+                     }
+                 }
+ 
+                 auto StopRoutingIpv6 = iface->StopRoutingIpv6();
+-                if (!StopRoutingIpv6.waitForFinished() || !StopRoutingIpv6.returnValue()) {
++                if (!StopRoutingIpv6.waitForFinished() || generation != m_tunGeneration || !StopRoutingIpv6.returnValue()) {
+                     qCritical() << "Failed to disable IPv6 routing";
+                     return ErrorCode::InternalError;
+                 }
+@@ -318,7 +378,7 @@ ErrorCode XrayProtocol::setupRouting()
+                     config.insert("vpnServer", m_remoteAddress);
+ 
+                     auto enablePeerTraffic = iface->enablePeerTraffic(config);
+-                    if (!enablePeerTraffic.waitForFinished() || !enablePeerTraffic.returnValue()) {
++                    if (!enablePeerTraffic.waitForFinished() || generation != m_tunGeneration || !enablePeerTraffic.returnValue()) {
+                         qCritical() << "Failed to enable peer traffic";
+                         return ErrorCode::InternalError;
+                     }
+diff --git a/client/core/protocols/xrayProtocol.h b/client/core/protocols/xrayProtocol.h
+index f916be9..07f7420 100644
+--- a/client/core/protocols/xrayProtocol.h
++++ b/client/core/protocols/xrayProtocol.h
+@@ -34,6 +34,11 @@ private:
+     QString m_socksPassword;
+     int m_socksPort = 10808;
+ 
++#ifdef Q_OS_WIN
++    QString m_tunName;
++#endif
++    quint64 m_tunGeneration = 0;
++    bool m_settingUpTun = false;
+     QSharedPointer<IpcProcessInterfaceReplica> m_tun2socksProcess;
+     int m_tun2socksRetryCount = 0;
+     static constexpr int maxTun2SocksRetries = 5;
+diff --git a/ipc/ipcserver.cpp b/ipc/ipcserver.cpp
+index 2d9dd6c..73af9c5 100644
+--- a/ipc/ipcserver.cpp
++++ b/ipc/ipcserver.cpp
+@@ -46,19 +46,38 @@ int IpcServer::createPrivilegedProcess()
+         return -1;
+     }
+ 
+-    // Make sure any connections are handed to QtRO
+-    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [pd]() {
+-        qDebug() << "IpcServer new connection";
+-        if (pd.serverNode) {
+-            pd.serverNode->addHostSideConnection(pd.localServer->nextPendingConnection());
+-            pd.serverNode->enableRemoting(pd.ipcProcess.data());
++    // Keep descriptors in the map. Capturing a descriptor by value here
++    // would make the server and its signal handlers keep each other alive.
++    const int id = m_localpid;
++    QObject::connect(pd.localServer.data(), &QLocalServer::newConnection, this, [this, id]() {
++        auto it = m_processes.find(id);
++        if (it == m_processes.end())
++            return;
++        auto *socket = it->localServer->nextPendingConnection();
++        if (!socket)
++            return;
++#ifdef Q_OS_WIN
++        // One process endpoint belongs to one replica. A client that exits at
++        // logoff may lose its final queued kill() while the service survives.
++        if (!it->ipcProcess->attachOwner()) {
++            socket->abort();
++            socket->deleteLater();
++            return;
+         }
++        QObject::connect(socket, &QLocalSocket::disconnected, this, [this, id]() {
++            auto owner = m_processes.find(id);
++            if (owner == m_processes.end())
++                return;
++            if (owner->ipcProcess->releaseOwner())
++                m_processes.erase(owner);
++        }, Qt::QueuedConnection); // QtRO must finish processing socket teardown first.
++#endif
++        it->serverNode->addHostSideConnection(socket);
++        it->serverNode->enableRemoting(it->ipcProcess.data());
+     });
+ 
+     QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::error, this,
+-                     [pd](QRemoteObjectNode::ErrorCode errorCode) { qDebug() << "QRemoteObjectHost::error" << errorCode; });
+-
+-    QObject::connect(pd.serverNode.data(), &QRemoteObjectHost::destroyed, this, [pd]() { qDebug() << "QRemoteObjectHost::destroyed"; });
++                     [](QRemoteObjectNode::ErrorCode errorCode) { qDebug() << "QRemoteObjectHost::error" << errorCode; });
+ 
+     m_processes.insert(m_localpid, pd);
+ 
+diff --git a/ipc/ipcserverprocess.cpp b/ipc/ipcserverprocess.cpp
+index 0442ce6..ed29e4e 100644
+--- a/ipc/ipcserverprocess.cpp
++++ b/ipc/ipcserverprocess.cpp
+@@ -27,15 +27,46 @@ IpcServerProcess::~IpcServerProcess()
+     qDebug() << "IpcServerProcess::~IpcServerProcess";
+ }
+ 
++#ifdef Q_OS_WIN
++bool IpcServerProcess::attachOwner()
++{
++    if (m_hasOwner || m_retired)
++        return false;
++    m_hasOwner = true;
++    return true;
++}
++
++bool IpcServerProcess::releaseOwner()
++{
++    if (!m_hasOwner)
++        return false;
++    m_hasOwner = false;
++    if (!m_tunChild)
++        return false;
++    m_retired = true;
++    if (m_process->state() != QProcess::NotRunning)
++        m_process->kill(); // Only this IPC channel's child, never a process-name match.
++    return true;
++}
++#endif
++
+ void IpcServerProcess::start()
+ {
+     if (m_process->program().isEmpty()) {
+         qDebug() << "IpcServerProcess failed to start, program is empty";
++        return;
+     }
+ 
+-    Utils::killProcessByName(m_process->program());
++#ifdef Q_OS_WIN
++    if (!m_hasOwner || m_retired || m_process->state() != QProcess::NotRunning)
++        return;
++    m_tunChild = m_program == amnezia::PermittedProcess::Tun2Socks;
++    if (!m_tunChild)
++#endif
++        Utils::killProcessByName(m_process->program());
+     m_process->start();
+-    qDebug() << "IpcServerProcess started, " << m_process->program() << m_process->arguments();
++    // Arguments can include local SOCKS credentials.
++    qDebug() << "IpcServerProcess started, " << m_process->program();
+ 
+     m_process->waitForStarted();
+ }
+diff --git a/ipc/ipcserverprocess.h b/ipc/ipcserverprocess.h
+index 722b04f..01d7545 100644
+--- a/ipc/ipcserverprocess.h
++++ b/ipc/ipcserverprocess.h
+@@ -14,6 +14,10 @@ public:
+     explicit IpcServerProcess(QObject *parent = nullptr);
+     virtual ~IpcServerProcess();
+ 
++#ifdef Q_OS_WIN
++    bool attachOwner();
++    bool releaseOwner();
++#endif
+     void start() override;
+     void terminate() override;
+     void kill() override;
+@@ -38,6 +42,11 @@ public:
+ signals:
+ 
+ private:
++#ifdef Q_OS_WIN
++    bool m_hasOwner = false;
++    bool m_tunChild = false;
++    bool m_retired = false;
++#endif
+     amnezia::PermittedProcess m_program = amnezia::PermittedProcess::Invalid;
+     QSharedPointer<QProcess> m_process;
+ };
+diff --git a/service/server/router_win.cpp b/service/server/router_win.cpp
+index 5f8c440..ba8fdf3 100644
+--- a/service/server/router_win.cpp
++++ b/service/server/router_win.cpp
+@@ -1,4 +1,5 @@
+ #include "router_win.h"
++#include "tun_address_win.h"
+ 
+ #include <string>
+ #include <tlhelp32.h>
+@@ -311,73 +312,11 @@ void RouterWin::resetIpStack()
+ 
+ bool RouterWin::createTun(const QString &dev, const QString &subnet)
+ {
+-    NET_LUID luid;
+-    DWORD res = ConvertInterfaceAliasToLuid(reinterpret_cast<const wchar_t*>(dev.utf16()), &luid);
+-    if (res != NO_ERROR) {
+-        qCritical() << "Failed to convert luid: " << res;
+-        return false;
+-    }
+-
+-    HANDLE hEvent = CreateEvent(nullptr, true, false, nullptr);
+-    if (!hEvent) {
+-        qCritical() << "Failed to allocate event object";
+-        return false;
+-    }
+-    auto _guardEvent = qScopeGuard([hEvent](){ CloseHandle(hEvent); });
+-
+-    struct {
+-        HANDLE hEvent;
+-        NET_LUID luid;
+-        const QString &subnet;
+-        bool found;
+-    } ctx = { .hEvent = hEvent, .luid = luid, .subnet = subnet, .found = false };
+-
+-    auto cb = [](void *priv, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE NotificationType) {
+-        auto* c = reinterpret_cast<decltype(ctx)*>(priv);
+-        if (row != nullptr && row->InterfaceLuid.Value == c->luid.Value && row->Address.si_family == AF_INET) {
+-            char ip[INET_ADDRSTRLEN];
+-            inet_ntop(row->Address.Ipv4.sin_family, &row->Address.Ipv4.sin_addr, ip, INET_ADDRSTRLEN);
+-            if (c->subnet == ip) {
+-                c->found = true;
+-                SetEvent(c->hEvent);
+-            }
+-        }
+-    };
+-
+-    HANDLE hNotif;
+-    res = NotifyUnicastIpAddressChange(AF_INET, cb, &ctx, false, &hNotif);
+-    if (res != NO_ERROR) {
+-        qCritical() << "Failed to subscribe to interface change";
+-        return false;
+-    }
+-    auto _guardNotif = qScopeGuard([hNotif](){ CancelMibChangeNotify2(hNotif); });
+-
+-    MIB_UNICASTIPADDRESS_ROW row;
+-    InitializeUnicastIpAddressEntry(&row);
+-
+-    row.InterfaceLuid = luid;
+-    row.Address.si_family = AF_INET;
+-
+-    inet_pton(AF_INET, subnet.toStdString().c_str(), &row.Address.Ipv4.sin_addr);
+-
+-    row.OnLinkPrefixLength = 32;
+-    row.ValidLifetime = 0xffffffff;
+-    row.PreferredLifetime = 0xffffffff;
+-    row.DadState = IpDadStatePreferred;
+-
+-    res = CreateUnicastIpAddressEntry(&row);
+-    if (res != NO_ERROR && res != ERROR_OBJECT_ALREADY_EXISTS) {
+-        qDebug() << "Failed to create IP address:" << res;
+-        return false;
+-    }
+-
+-    res = WaitForSingleObject(hEvent, 10000);
+-    if (res == WAIT_TIMEOUT) {
+-        qCritical() << "Timeout of waiting for IP assignment for " << dev << " device";
+-        return false;
+-    }
+-
+-    return ctx.found;
++    const DWORD status = vopren::ensureTunAddress(
++        reinterpret_cast<PCWSTR>(dev.utf16()), subnet.toLatin1().constData());
++    if (status != NO_ERROR)
++        qCritical() << "Windows TUN address not ready, status:" << status;
++    return status == NO_ERROR;
+ }
+ 
+ void RouterWin::suspendWcmSvc(bool suspend)
+diff --git a/service/server/tun_address_win.h b/service/server/tun_address_win.h
+new file mode 100644
+index 0000000..516584e
+--- /dev/null
++++ b/service/server/tun_address_win.h
+@@ -0,0 +1,77 @@
++// The adapter can already have its address when tun2socks signals readiness.
++// A notification is neither required for an existing address nor proof of DAD.
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <iphlpapi.h>
++
++namespace vopren {
++
++struct WindowsTunApi {
++    decltype(&::ConvertInterfaceAliasToLuid) resolve = ::ConvertInterfaceAliasToLuid;
++    decltype(&::CreateUnicastIpAddressEntry) create = ::CreateUnicastIpAddressEntry;
++    decltype(&::GetUnicastIpAddressEntry) read = ::GetUnicastIpAddressEntry;
++    decltype(&::GetTickCount64) now = ::GetTickCount64;
++    decltype(&::Sleep) wait = ::Sleep;
++};
++
++// Return a Win32 status. Never adopt an address from another adapter or
++// change a pre-existing address to make it fit the requested configuration.
++inline DWORD ensureTunAddress(PCWSTR alias, const char *ipv4,
++                              const WindowsTunApi &api = {})
++{
++    MIB_UNICASTIPADDRESS_ROW key{};
++    InitializeUnicastIpAddressEntry(&key);
++    key.Address.si_family = AF_INET;
++    if (inet_pton(AF_INET, ipv4, &key.Address.Ipv4.sin_addr) != 1)
++        return ERROR_INVALID_PARAMETER;
++    auto status = api.resolve(alias, &key.InterfaceLuid);
++    if (status != NO_ERROR)
++        return status;
++
++    key.OnLinkPrefixLength = 32;
++    key.ValidLifetime = key.PreferredLifetime = 0xffffffffu;
++    status = api.create(&key);
++    if (status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS)
++        return status;
++
++    constexpr ULONGLONG timeoutMs = 10000;
++    const auto start = api.now();
++    for (;;) {
++        // Never carry a returned interface index/status into the next lookup.
++        auto current = key;
++        status = api.read(&current);
++        if (status == NO_ERROR) {
++            if (current.InterfaceLuid.Value != key.InterfaceLuid.Value ||
++                current.Address.si_family != AF_INET ||
++                current.Address.Ipv4.sin_addr.s_addr != key.Address.Ipv4.sin_addr.s_addr ||
++                current.OnLinkPrefixLength != 32 || current.SkipAsSource)
++                return ERROR_INVALID_DATA;
++            switch (current.DadState) {
++            case IpDadStatePreferred: {
++                NET_LUID active{};
++                status = api.resolve(alias, &active);
++                if (status != NO_ERROR)
++                    return status;
++                return active.Value == key.InterfaceLuid.Value ? NO_ERROR : ERROR_RETRY;
++            }
++            case IpDadStateTentative:
++                break;
++            case IpDadStateDuplicate:
++                return ERROR_DUP_NAME;
++            default:
++                return ERROR_INVALID_STATE;
++            }
++        } else if (status != ERROR_NOT_FOUND) {
++            return status;
++        }
++        const auto elapsed = api.now() - start;
++        if (elapsed >= timeoutMs)
++            return ERROR_TIMEOUT;
++        const auto left = timeoutMs - elapsed;
++        api.wait(static_cast<DWORD>(left < 50 ? left : 50));
++    }
++}
++
++} // namespace vopren

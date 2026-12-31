@@ -13,6 +13,29 @@ def verify(actual, expected, label):
     if actual != expected:
         raise RuntimeError(f"{label}: expected {expected!r}, got {actual!r}")
 
+def apply_windows_tun_patch(dest):
+    patch = Path(__file__).resolve().parent / "patches/0003-windows-tun-lifetime.patch"
+    expected = {
+        "client/core/protocols/xrayProtocol.cpp",
+        "client/core/protocols/xrayProtocol.h",
+        "ipc/ipcserver.cpp",
+        "ipc/ipcserverprocess.cpp",
+        "ipc/ipcserverprocess.h",
+        "service/server/router_win.cpp",
+        "service/server/tun_address_win.h",
+    }
+    normalized = dest / ".git" / patch.name
+    normalized.write_bytes(patch.read_bytes().replace(b"\r\n", b"\n"))
+    git(dest, "apply", "--cached", "--check", str(normalized))
+    git(dest, "apply", "--cached", str(normalized))
+    verify(set(git(dest, "diff", "--cached", "--name-only").splitlines()),
+           expected, "Windows TUN patch scope")
+    git(dest, "checkout-index", "--force", "--", *sorted(expected))
+    git(dest, "diff", "--cached", "--check")
+    verify(git(dest, "diff", "--name-only"), "", "Windows TUN index/worktree agreement")
+    git(dest, "commit", "-m", "Windows: bind TUN lifetime to client and check IPv4 readiness")
+    return {"local_patch": patch.name, "head": git(dest, "rev-parse", "HEAD"), "files": sorted(expected)}
+
 def prepare(dest, report, m):
     if dest.exists() or report.exists():
         raise RuntimeError("Destination and report must not exist.")
@@ -84,6 +107,7 @@ def prepare(dest, report, m):
     verify(git(dest, "diff", "--name-only"), "", "OpenVPN index/worktree agreement")
     git(dest, "commit", "-m", "Enhanced: backport OpenVPN 2.7.0 type fixes")
     applied.append({"local_patch": openvpn_patch.name, "head": git(dest, "rev-parse", "HEAD"), "files": sorted(openvpn_files)})
+    applied.append(apply_windows_tun_patch(dest))
     git(dest, "diff", "--check", m["base"], "HEAD")
     verify(git(dest, "status", "--porcelain"), "", "clean worktree")
     report.mkdir(parents=True)

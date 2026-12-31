@@ -1,0 +1,137 @@
+// Test double for selected Qt APIs only. No real network or subprocess.
+#include <iostream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <cassert>
+#include <cstdint>
+#define Q_OS_WIN 1
+using quint64 = uint64_t;
+struct Debug { template<class T> Debug& operator<<(const T&){return *this;} };
+Debug qDebug(){return {};} Debug qWarning(){return {};} Debug qCritical(){return {};}
+struct QString {
+    std::string s;
+    QString(const char *p=""):s(p){}
+    bool contains(const char *v) const {return s.find(v)!=std::string::npos;}
+    bool isEmpty() const {return s.empty();}
+    static QString number(int){return {};}
+    template<class... Args> QString arg(Args...) const{return *this;}
+    QString left(int)const{return *this;}
+    QString operator+(QString v)const{return v;}
+};
+#define QStringLiteral QString
+struct QUuid { enum Format {Id128}; static QUuid createUuid(){return {};} QString toString(Format){return "newtun";} };
+struct QProcess {
+    enum ExitStatus {NormalExit,CrashExit};
+    enum ProcessError {FailedToStart,Crashed};
+    enum ProcessState {NotRunning,Running};
+    ProcessState phase=NotRunning;
+    int killed=0, starts=0;
+    ProcessState state(){return phase;}
+    void kill(){++killed;phase=NotRunning;}
+    void start(){++starts;phase=Running;}
+    QString program(){return "program";}
+    void waitForStarted(){}
+};
+namespace Utils {int calls=0;void killProcessByName(QString){++calls;}}
+namespace amnezia {enum class PermittedProcess {Invalid,Tun2Socks,OpenVPN};}
+using namespace amnezia;
+struct IpcServerProcess {
+    bool m_hasOwner=false,m_tunChild=false,m_retired=false;
+    PermittedProcess m_program=PermittedProcess::Tun2Socks;
+    std::shared_ptr<QProcess> m_process=std::make_shared<QProcess>();
+    bool attachOwner();bool releaseOwner();void start();
+};
+// SERVER
+namespace Qt {enum Type{QueuedConnection};}
+enum class ErrorCode {NoError, AmneziaServiceConnectionFailed,Tun2SockExecutableCrashed,InternalError};
+namespace Vpn {enum class ConnectionState{Connected};}
+struct Read {QString v;bool waitForFinished(){return true;} QString returnValue(){return v;}};
+struct QRemoteObjectReplica {
+    enum State {Valid,Suspect};
+    std::function<void(State)> stateChanged;
+};
+struct IpcProcessInterfaceReplica:QRemoteObjectReplica {
+    bool valid=true;
+    bool isReplicaValid(){return valid;}
+    int starts=0;
+    void start(){++starts;}
+    void setProgram(PermittedProcess){}
+    void setArguments(std::initializer_list<QString>){}
+    Read readAllStandardError(){return {"[STACK] tun://name <-> socks5://local"};}
+    Read readAllStandardOutput(){return {"resource busy"};}
+    std::function<void()> readyReadStandardError;
+    std::function<void(int,QProcess::ExitStatus)> finished;
+    std::function<void(QProcess::ProcessError)> errorOccurred;
+};
+struct Replica:std::shared_ptr<IpcProcessInterfaceReplica>{
+    auto data(){return get();}
+    void make(){reset(new IpcProcessInterfaceReplica);}
+};
+struct IpcClient {
+    static inline Replica next;
+    static Replica CreatePrivilegedProcess(){return next;}
+};
+struct QTimer {
+    static inline std::function<void()> callback;
+    template<class F>static void singleShot(int,void*,F f){callback=f;}
+};
+struct XrayProtocol {
+    bool m_stopped=false,m_settingUpTun=false,connected=false;
+    unsigned long long m_tunGeneration=0;
+    int m_tun2socksRetryCount=0,maxTun2SocksRetries=5,tun2socksRetryDelayMs=400,m_socksPort=1080;
+    QString m_tunName,m_socksUser,m_socksPassword;
+    ErrorCode error=ErrorCode::NoError;
+    Replica m_tun2socksProcess;
+    int routes=0;
+    bool isConnected(){return connected;}
+    ErrorCode setupRouting(){++routes;return ErrorCode::NoError;}
+    void setConnectionState(Vpn::ConnectionState){connected=true;}
+    void stop(){m_stopped=true;connected=false;++m_tunGeneration;}
+    void setLastError(ErrorCode e){error=e;}
+    template<class A,class B,class F>void connect(A *obj,B member,void*,F slot,Qt::Type){obj->*member=slot;}
+    ErrorCode startTun2Socks();
+};
+// CLIENT
+int main(){
+    IpcServerProcess a,b,other;
+    a.start(); assert(!a.m_process->starts);
+    assert(a.attachOwner() && !a.attachOwner());
+    assert(b.attachOwner());
+    a.start(); b.start(); a.start();
+    assert(a.m_process->starts==1 && !Utils::calls);
+    assert(a.releaseOwner() && a.m_process->killed==1 && !b.m_process->killed);
+    assert(!a.releaseOwner() && !a.attachOwner()); a.start();
+    assert(a.m_process->starts==1);
+    b.m_process->phase=QProcess::NotRunning;
+    assert(b.releaseOwner() && !b.m_process->killed);
+    other.m_program=PermittedProcess::OpenVPN;
+    assert(other.attachOwner()); other.start();
+    assert(Utils::calls==1 && !other.releaseOwner() && !other.m_process->killed && other.attachOwner());
+    std::cout<<"Server ownership / duplicate / retirement / isolation / reconnect OK\n";
+    XrayProtocol x;
+    assert(x.startTun2Socks()==ErrorCode::AmneziaServiceConnectionFailed);
+    IpcClient::next.make(); IpcClient::next->valid=false;
+    assert(x.startTun2Socks()==ErrorCode::AmneziaServiceConnectionFailed);
+    IpcClient::next.make(); auto old=IpcClient::next;
+    assert(x.startTun2Socks()==ErrorCode::NoError);
+    old->finished(1,QProcess::NormalExit);
+    assert(QTimer::callback);
+    x.stop();x.m_stopped=false;
+    IpcClient::next.make(); auto current=IpcClient::next;
+    assert(x.startTun2Socks()==ErrorCode::NoError);
+    QTimer::callback(); old->readyReadStandardError();old->errorOccurred(QProcess::FailedToStart);
+    old->stateChanged(QRemoteObjectReplica::Suspect);old->finished(1,QProcess::CrashExit);
+    assert(!x.routes && !x.m_stopped && current->starts==1 && x.error==ErrorCode::NoError);
+    current->readyReadStandardError();current->readyReadStandardError();
+    assert(x.connected && x.routes==1);
+    current->stateChanged(QRemoteObjectReplica::Suspect);
+    assert(!x.connected && x.m_stopped && x.error==ErrorCode::AmneziaServiceConnectionFailed);
+    XrayProtocol y;
+    IpcClient::next.make();
+    assert(y.startTun2Socks()==ErrorCode::NoError);
+    IpcClient::next->errorOccurred(QProcess::FailedToStart);
+    assert(y.error==ErrorCode::Tun2SockExecutableCrashed && y.m_stopped);
+    std::cout<<"Client null/invalid IPC, stale signals, pending retry, duplicate banner, connection loss, start failure OK\n";
+}
