@@ -1,2 +1,2 @@
-request=2026-12-31-vopren-1.0.1-test
-mode=package
+request=2026-12-31-101-registry-smoke-only
+mode=package-smoke-resume

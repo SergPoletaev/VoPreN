@@ -15,6 +15,7 @@ on:
           - windows
           - domain
           - package
+          - package-smoke-resume
           - rc17-validation
           - smoke-source-check
         default: audit
@@ -27,6 +28,9 @@ concurrency:
 jobs:
   audit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       domain: ${{ steps.mode.outputs.domain }}
       package: ${{ steps.mode.outputs.package }}
@@ -34,6 +38,7 @@ jobs:
       compile: ${{ steps.mode.outputs.compile }}
       validation_only: ${{ steps.mode.outputs.validation_only }}
       source_check: ${{ steps.mode.outputs.source_check }}
+      resume_smoke: ${{ steps.mode.outputs.resume_smoke }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +59,7 @@ jobs:
           compile=false
           validation_only=false
           source_check=false
+          resume_smoke=false
           case "$REQUEST_MODE" in
             audit) ;;
             smoke-source-check) source_check=true ;;
@@ -61,6 +67,7 @@ jobs:
             windows) compile=true; bulk=true ;;
             domain) domain=true; bulk=true; compile=true ;;
             package) domain=true; bulk=true; compile=true; package=true ;;
+            package-smoke-resume) resume_smoke=true ;;
             rc17-validation) domain=true; bulk=true; compile=true; package=true; validation_only=true ;;
             *) echo "Invalid candidate mode: $REQUEST_MODE"; exit 1 ;;
           esac
@@ -70,6 +77,7 @@ jobs:
           echo "compile=$compile" >> "$GITHUB_OUTPUT"
           echo "validation_only=$validation_only" >> "$GITHUB_OUTPUT"
           echo "source_check=$source_check" >> "$GITHUB_OUTPUT"
+          echo "resume_smoke=$resume_smoke" >> "$GITHUB_OUTPUT"
       - name: Check script and manifest
         run: |
           python3 -m py_compile prepare.py build/stages/stage2/integrate.py build/stages/stage3/prepare_package.py build/stages/stage4/integrate.py build/stages/stage5/integrate.py build/stages/stage6/integrate.py build/stages/stage8/integrate.py build/stages/stage9/harden_installer.py build/stages/stage12/integrate.py build/stages/stage14/integrate.py build/stages/stage19/integrate_palette.py build/stages/stage21/integrate_brand.py build/stages/stage22/integrate.py build/stages/stage24/integrate.py build/stages/stage24/inventory.py build/stages/stage26/integrate.py build/stages/stage26/inventory.py build/stages/stage31/integrate.py build/stages/stage33/integrate.py build/stages/stage43/integrate.py build/stages/stage45/integrate.py build/stages/stage48/integrate.py build/stages/stage50/integrate.py build/stages/stage52/integrate.py diagnostics/integrate.py
@@ -77,7 +85,22 @@ jobs:
       - name: Verify RC8 public production profile
         if: steps.mode.outputs.package == 'true'
         run: python3 build/stages/stage16/verify_profile.py
+      - name: Validate immutable prior package evidence before smoke-only continuation
+        if: steps.mode.outputs.resume_smoke == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 1118e1326d64dcb5fe9300147694546e8146666a
+          git diff --name-only 1118e1326d64dcb5fe9300147694546e8146666a HEAD | sort > /tmp/vopren-changes
+          printf '%s\n' '.github/workflows/windows-candidate.yml' 'build/stages/stage29/registered-maintenance.ps1' 'build/stages/stage7/installer-smoke.ps1' 'ci/build-request.txt' | sort > /tmp/vopren-allowed
+          diff -u /tmp/vopren-allowed /tmp/vopren-changes
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/52999870427 --jq '.head_sha' | grep -Fx '1118e1326d64dcb5fe9300147694546e8146666a'
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/52999870427/jobs --jq '[.jobs[] | select(.name == "audit" or .name == "compile") | {name,conclusion}]' | jq -e 'length == 2 and all(.conclusion == "success")'
+          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/18344793702 | jq -e '.id == 18344793702 and .name == "VoPreN-1.0.1-Windows-x64-Test" and .expired == false and .workflow_run.id == 52999870427'
+          echo "Reusing exact validated package from run 52999870427, installer SHA-256 6be370766d848ac437f2ef3e2cf2e531d559263053d32d5a49f7923ee020f7e8"
       - name: Verify pinned source integration
+        if: steps.mode.outputs.resume_smoke != 'true'
         run: |
           python3 prepare.py --dest candidate --report integration-report
           cat integration-report/integration.json
@@ -692,7 +715,7 @@ jobs:
           }
   smoke:
     needs: [audit, compile]
-    if: needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true' && needs.compile.result == 'success'
+    if: ${{ always() && needs.audit.result == 'success' && ((needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true' && needs.compile.result == 'success') || (needs.audit.outputs.resume_smoke == 'true' && needs.compile.result == 'skipped')) }}
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -772,10 +795,27 @@ jobs:
             if ($LASTEXITCODE -ne 0) {throw 'AWG peer build failed'}
           } finally {Pop-Location}
       - name: Download exact Test artifact from this run
+        if: needs.audit.outputs.resume_smoke != 'true'
         uses: actions/download-artifact@v4
         with:
           name: VoPreN-1.0.1-Windows-x64-Test
           path: candidate-package
+      - name: Download immutable previously compiled Test artifact
+        if: needs.audit.outputs.resume_smoke == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: VoPreN-1.0.1-Windows-x64-Test
+          path: candidate-package
+          run-id: 52999870427
+          github-token: ${{ github.token }}
+      - name: Validate original installer identity before continuation
+        if: needs.audit.outputs.resume_smoke == 'true'
+        shell: pwsh
+        run: |
+          $info=Get-Content candidate-package/build-info.json -Raw | ConvertFrom-Json
+          $actual=(Get-FileHash -LiteralPath candidate-package/VoPreN_1.0.1_Test_WINDOWS-X64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($info.integration_commit -cne '1118e1326d64dcb5fe9300147694546e8146666a' -or [long]$info.run_id -ne 52999870427 -or $actual -cne '6be370766d848ac437f2ef3e2cf2e531d559263053d32d5a49f7923ee020f7e8' -or $info.installer_sha256 -cne $actual) { throw 'Resume artifact identity mismatch' }
+          Write-Host "Previously compiled installer SHA-256: $actual"
       - name: Extract exact compiler and validate source patch against package metadata
         shell: pwsh
         run: |
@@ -820,13 +860,15 @@ jobs:
         timeout-minutes: 16
         shell: pwsh
         env:
-          SMOKE_ARTIFACT_ID: ${{ needs.compile.outputs.artifact_id }}
+          SMOKE_ARTIFACT_ID: ${{ needs.audit.outputs.resume_smoke == 'true' && '18344793702' || needs.compile.outputs.artifact_id }}
+          SMOKE_PACKAGE_RUN: ${{ needs.audit.outputs.resume_smoke == 'true' && '52999870427' || github.run_id }}
+          SMOKE_PACKAGE_COMMIT: ${{ needs.audit.outputs.resume_smoke == 'true' && '1118e1326d64dcb5fe9300147694546e8146666a' || github.sha }}
         run: |
           $env:VOPREN_TEST_SERVICE_CRASH='0'
           $env:VOPREN_FINAL_ROUTING_TRIAL='1'
           $env:VOPREN_EXPECT_AWG_DATA_PATH='1'
           $env:VOPREN_TEST_FENCE_RECOVERY=(Resolve-Path fence-build/Release/vopren_fence_recovery.exe).Path
-          ./build/stages/stage7/installer-smoke.ps1 -CandidateVersion rc19 -Extended -LiveRoutes -ArtifactDir (Join-Path $PWD 'candidate-package') -EvidenceDir (Join-Path $PWD 'smoke-evidence') -ExpectedRun $env:GITHUB_RUN_ID -ExpectedCommit $env:GITHUB_SHA -ExpectedArtifact $env:SMOKE_ARTIFACT_ID -NativeServiceProbe (Join-Path $PWD 'probe-build/Release/vopren_service_probe.exe') -AwgPeerProbe (Join-Path $PWD 'awg-peer.exe') -AwgOverlayProbe (Join-Path $PWD 'overlay-build/Release/vopren_awg_overlay.exe')
+          ./build/stages/stage7/installer-smoke.ps1 -CandidateVersion rc19 -Extended -LiveRoutes -ArtifactDir (Join-Path $PWD 'candidate-package') -EvidenceDir (Join-Path $PWD 'smoke-evidence') -ExpectedRun $env:SMOKE_PACKAGE_RUN -ExpectedCommit $env:SMOKE_PACKAGE_COMMIT -ExpectedArtifact $env:SMOKE_ARTIFACT_ID -NativeServiceProbe (Join-Path $PWD 'probe-build/Release/vopren_service_probe.exe') -AwgPeerProbe (Join-Path $PWD 'awg-peer.exe') -AwgOverlayProbe (Join-Path $PWD 'overlay-build/Release/vopren_awg_overlay.exe')
       - name: Upload runtime smoke evidence
         if: always()
         uses: actions/upload-artifact@v7

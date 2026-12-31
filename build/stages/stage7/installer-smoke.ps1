@@ -518,7 +518,8 @@ try {
     }
     Assert-MigrationMarker 'after synthetic preservation fixture'
     if ($CandidateVersion -in @('rc11','rc12','rc13','rc14','rc15','rc16','rc17','rc18','rc19')) {
-        & (Join-Path $PSScriptRoot '../stage29/registered-maintenance.ps1') -Maintenance $maintenance -Evidence (Join-Path $evidence 'registered-maintenance.json')
+        $expectedVersion=if($info.release_channel -ceq 'test'){'1.0.1'}else{'1.0.0'}
+        & (Join-Path $PSScriptRoot '../stage29/registered-maintenance.ps1') -Maintenance $maintenance -Evidence (Join-Path $evidence 'registered-maintenance.json') -ExpectedVersion $expectedVersion
         $report.registered_maintenance_checked = $true
         Save-Report
     }

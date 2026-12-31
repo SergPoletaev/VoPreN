@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$Maintenance,[Parameter(Mandatory)][string]$Evidence)
+﻿param([Parameter(Mandatory)][string]$Maintenance,[Parameter(Mandatory)][string]$Evidence,[ValidateSet('1.0.0','1.0.1')][string]$ExpectedVersion = '1.0.0')
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'SergPoletaev/VoPreN'){throw 'Disposable Windows CI only'}
 $exe=(Resolve-Path -LiteralPath $Maintenance).Path
@@ -57,7 +57,9 @@ try {
     $result.display_version=$entry.DisplayVersion
     $result.publisher=$entry.Publisher
     Save-Evidence
-    if($entry.DisplayName -cne 'VoPreN' -or $entry.Publisher -cne 'VoPreN' -or $entry.DisplayVersion -notmatch '^1\.0\.0(?:[.-].*)?$'){throw 'Installed-app registry identity mismatch'}
+    $result.expected_version=$ExpectedVersion
+    $versionOk=if($ExpectedVersion -ceq '1.0.1'){$entry.DisplayVersion -ceq $ExpectedVersion}else{$entry.DisplayVersion -match '^1\.0\.0(?:[.-].*)?$'}
+    if($entry.DisplayName -cne 'VoPreN' -or $entry.Publisher -cne 'VoPreN' -or !$versionOk){throw 'Installed-app registry identity mismatch'}
     $result.registry_identity_passed=$true
     Save-Evidence
     # ModifyPath is optional for a standalone product; Windows only needs UninstallString.
