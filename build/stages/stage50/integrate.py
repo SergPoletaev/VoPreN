@@ -19,7 +19,21 @@ def integrate(root):
         changes[p]=s.replace(a,b)
     v="client/vpnConnection.cpp"
     vh="client/vpnConnection.h"
-    rep(v,"#include <QHostInfo>\n","#include <QHostInfo>\n#include <QHostAddress>\n#include <QNetworkInterface>\n#include <QElapsedTimer>\n")
+    rep(v,"#include <QHostInfo>\n","#include <QHostInfo>\n#include <QHostAddress>\n#include <QNetworkInterface>\n#include <QElapsedTimer>\n#ifdef Q_OS_WIN\n#include \"core/protocols/xrayProtocol.h\"\n#endif\n")
+    # The old settlement probe knew only the literal tun2. Bind it to the
+    # actual session alias rather than wait for or remove another adapter.
+    xp="client/core/protocols/xrayProtocol.cpp"
+    xh="client/core/protocols/xrayProtocol.h"
+    rep(xh,"    void stop() override;\n","    void stop() override;\n#ifdef Q_OS_WIN\n    QString sessionTunName() const { return m_tunName; }\n#endif\n")
+    rep(xp,"if (resourceBusy && m_tun2socksRetryCount < maxTun2SocksRetries) {",
+           "if (resourceBusy && !isConnected() && !m_settingUpTun && m_tun2socksRetryCount < maxTun2SocksRetries) {")
+    rep("client/core/utils/ipcClient.cpp",
+        "        const int pid = createPrivilegedProcess.returnValue();\n",
+        "        const int pid = createPrivilegedProcess.returnValue();\n        if (pid <= 0) {\n            qCritical() << \"Privileged process endpoint creation failed\";\n            return nullptr;\n        }\n")
+    rep("ipc/ipcserverprocess.cpp",
+        "    if (!m_tunChild)\n        return false;",
+        "    if (!m_tunChild && (m_process->state() != QProcess::NotRunning ||\n        (m_program != amnezia::PermittedProcess::Tun2Socks && m_program != amnezia::PermittedProcess::Invalid)))\n        return false;")
+
     rep(vh,"   ErrorCode m_startError = ErrorCode::NoError;","""   ErrorCode m_startError = ErrorCode::NoError;
 #ifdef Q_OS_WIN
    bool m_disconnectSettling = false;
@@ -27,6 +41,7 @@ def integrate(root):
    bool m_disconnectRecoveryRequired = false;
    int m_disconnectReadySamples = 0;
    QString m_disconnectPeer;
+   QString m_disconnectTunName;
    QElapsedTimer m_disconnectDeadline;
    bool disconnectPathReady() const;
    void pollDisconnectReady();
@@ -58,7 +73,10 @@ bool VpnConnection::disconnectPathReady() const
         const auto name = network.humanReadableName();
         if (name.compare(QStringLiteral("AmneziaVPN"), Qt::CaseInsensitive) == 0
             || name.compare(QStringLiteral("AmneziaDomains"), Qt::CaseInsensitive) == 0
-            || name.compare(QStringLiteral("tun2"), Qt::CaseInsensitive) == 0)
+            || (!m_disconnectTunName.isEmpty()
+                && name.compare(m_disconnectTunName, Qt::CaseInsensitive) == 0)
+            || (m_disconnectTunName.isEmpty()
+                && name.compare(QStringLiteral("tun2"), Qt::CaseInsensitive) == 0))
             return false;
     }
     const QHostAddress peer(m_disconnectPeer);
@@ -112,12 +130,17 @@ void VpnConnection::disconnectFromVpn()
         m_disconnectStopFailed = false;
         m_disconnectReadySamples = 0;
         m_disconnectPeer = m_remoteAddress;
+        m_disconnectTunName.clear();
+        if (const auto *xray = dynamic_cast<const XrayProtocol *>(m_vpnProtocol.data()))
+            m_disconnectTunName = xray->sessionTunName();
         onConnectionStateChanged(Vpn::ConnectionState::Disconnecting);
         m_connectionState = Vpn::ConnectionState::Disconnecting;
         emit connectionStateChanged(m_connectionState);
         QTimer::singleShot(0, this, [this] {
             if (!m_disconnectSettling) return;
             if (m_vpnProtocol) {
+                if (const auto *xray = dynamic_cast<const XrayProtocol *>(m_vpnProtocol.data()))
+                    m_disconnectTunName = xray->sessionTunName();
                 m_vpnProtocol->stop();
                 if (m_vpnProtocol->connectionState() == Vpn::ConnectionState::Error)
                     m_disconnectStopFailed = true;
@@ -293,12 +316,12 @@ bool IpSplitTunnelingUiController::isDynamicDomainRoutingEnabled() const""")
 
 void TestDomainRouting::tunConfigAccepted()""")
     # Keep candidate identity coherent; preserve binary/service IDs.
-    rep("deploy/installer/qif/controlscript.js","RC17 - CONTROLLED PILOT","1.0.0 STABLE")
+    rep("deploy/installer/qif/controlscript.js","RC17 - CONTROLLED PILOT","1.0.1 TEST")
     page="client/ui/qml/Pages2/PageSettingsAbout.qml"
     old=changes.get(page,(root/page).read_text(encoding="utf-8"))
     if old.count("VoPreN 1.0.0 RC17 Pilot")!=2:
         raise RuntimeError("Stable About anchor")
-    changes[page]=old.replace("VoPreN 1.0.0 RC17 Pilot","VoPreN 1.0.0 Stable")
+    changes[page]=old.replace("VoPreN 1.0.0 RC17 Pilot","VoPreN 1.0.1 Test")
     # Russian labels, no changes to default routing settings.
     import xml.etree.ElementTree as ET
     ts="client/translations/amneziavpn_ru_RU.ts"

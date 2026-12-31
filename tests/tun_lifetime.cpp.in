@@ -95,7 +95,9 @@ struct XrayProtocol {
 };
 // CLIENT
 int main(){
-    IpcServerProcess a,b,other;
+    IpcServerProcess a,b,other,unstarted;
+    assert(unstarted.attachOwner());
+    assert(unstarted.releaseOwner() && !unstarted.attachOwner() && !unstarted.m_process->killed);
     a.start(); assert(!a.m_process->starts);
     assert(a.attachOwner() && !a.attachOwner());
     assert(b.attachOwner());
@@ -128,6 +130,15 @@ int main(){
     assert(x.connected && x.routes==1);
     current->stateChanged(QRemoteObjectReplica::Suspect);
     assert(!x.connected && x.m_stopped && x.error==ErrorCode::AmneziaServiceConnectionFailed);
+    XrayProtocol z;
+    IpcClient::next.make();
+    assert(z.startTun2Socks()==ErrorCode::NoError);
+    auto finishedConnected=IpcClient::next;
+    finishedConnected->readyReadStandardError();
+    assert(z.connected);
+    QTimer::callback = {};
+    finishedConnected->finished(1,QProcess::NormalExit);
+    assert(!QTimer::callback && z.m_stopped && z.error==ErrorCode::Tun2SockExecutableCrashed);
     XrayProtocol y;
     IpcClient::next.make();
     assert(y.startTun2Socks()==ErrorCode::NoError);
