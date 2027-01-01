@@ -316,12 +316,12 @@ bool IpSplitTunnelingUiController::isDynamicDomainRoutingEnabled() const""")
 
 void TestDomainRouting::tunConfigAccepted()""")
     # Keep candidate identity coherent; preserve binary/service IDs.
-    rep("deploy/installer/qif/controlscript.js","RC17 - CONTROLLED PILOT","1.0.2 TEST")
+    rep("deploy/installer/qif/controlscript.js","RC17 - CONTROLLED PILOT","1.0.2 STABLE")
     page="client/ui/qml/Pages2/PageSettingsAbout.qml"
     old=changes.get(page,(root/page).read_text(encoding="utf-8"))
     if old.count("VoPreN 1.0.0 RC17 Pilot")!=2:
         raise RuntimeError("Stable About anchor")
-    changes[page]=old.replace("VoPreN 1.0.0 RC17 Pilot","VoPreN 1.0.2 Test")
+    changes[page]=old.replace("VoPreN 1.0.0 RC17 Pilot","VoPreN 1.0.2 Stable")
     # Russian labels, no changes to default routing settings.
     import xml.etree.ElementTree as ET
     ts="client/translations/amneziavpn_ru_RU.ts"

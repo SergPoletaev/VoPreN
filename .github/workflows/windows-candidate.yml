@@ -1,7 +1,7 @@
-name: VoPreN 1.0.2 Windows Test
+name: VoPreN 1.0.2 Windows Stable
 on:
   push:
-    branches: [fix/windows-ipv6-route-lifecycle]
+    branches: [main]
     paths:
       - ci/build-request.txt
   workflow_dispatch:
@@ -22,8 +22,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: vopren-102-test-${{ github.ref }}
-  cancel-in-progress: true
+  group: vopren-102-stable-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -605,16 +605,16 @@ jobs:
           $env:VOPREN_REQUIRE_CRASH_RECOVERY = '1'
           python ../build/stages/stage32/test-native-bindings.py $dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Package unsigned Windows x64 test installer
+      - name: Package unsigned Windows x64 Stable installer
         if: needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true'
         working-directory: candidate
         shell: pwsh
         run: |
           $ifw = $env:VOPREN_IFW_ROOT
           if(!$ifw -or $env:VOPREN_IFW_VERSION -cne '4.11.1-0-202612021339' -or !(Test-Path -LiteralPath (Join-Path $ifw 'bin/binarycreator.exe'))){throw 'Modern IFW unavailable; no fallback to 4.7'}
-          $name = 'VoPreN_1.0.2_Test_WINDOWS-X64'
+          $name = 'VoPreN_1.0.2_WINDOWS-X64'
           if(!(Test-Path -LiteralPath $env:VOPREN_IFW_BINARYCREATOR -PathType Leaf) -or !(Test-Path -LiteralPath $env:VOPREN_IFW_INSTALLERBASE -PathType Leaf)){throw 'Verified IFW tools missing'}
-          cpack --config deploy/build/CPackConfig.cmake -G IFW -C Release -B deploy/build -D "QTIFWDIR=$ifw" -D "CPACK_PACKAGE_FILE_NAME=$name" -D "CPACK_IFW_PACKAGE_TITLE=VoPreN 1.0.2 Test" -D "CPACK_IFW_TARGET_DIRECTORY=@ApplicationsDir@/VoPreN" -D "CPACK_IFW_BINARYCREATOR_EXECUTABLE=$env:VOPREN_IFW_BINARYCREATOR" -D "CPACK_IFW_INSTALLERBASE_EXECUTABLE=$env:VOPREN_IFW_INSTALLERBASE" -D "CPACK_IFW_FRAMEWORK_VERSION_FORCED=4.11.1"
+          cpack --config deploy/build/CPackConfig.cmake -G IFW -C Release -B deploy/build -D "QTIFWDIR=$ifw" -D "CPACK_PACKAGE_FILE_NAME=$name" -D "CPACK_IFW_PACKAGE_TITLE=VoPreN 1.0.2 Stable" -D "CPACK_IFW_TARGET_DIRECTORY=@ApplicationsDir@/VoPreN" -D "CPACK_IFW_BINARYCREATOR_EXECUTABLE=$env:VOPREN_IFW_BINARYCREATOR" -D "CPACK_IFW_INSTALLERBASE_EXECUTABLE=$env:VOPREN_IFW_INSTALLERBASE" -D "CPACK_IFW_FRAMEWORK_VERSION_FORCED=4.11.1"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-Item -LiteralPath "deploy/build/$name.exe" -ErrorAction Stop
           if ($exe.Length -lt 1MB) { throw 'Installer is unexpectedly small' }
@@ -626,7 +626,7 @@ jobs:
           Write-Host "Installer SHA-256: $hash"
           $candidateTree = git rev-parse 'HEAD^{tree}'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $info = [ordered]@{ source_repository = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"; integration_commit = $env:GITHUB_SHA; candidate_tree = $candidateTree; run_id = $env:GITHUB_RUN_ID; installer_sha256 = $hash; signed = $false; release_channel = 'test'; experimental_native_vless_enabled = $false; working_pc_approved = $false; production_public_profile_configured = $true; premium_verified = $false; runtime_verified = $false; release_approved = $false; operator_host_verified = $false; operator_install_verified = $false; operator_uninstall_verified = $false; operator_premium_config_recognized = $false; operator_awg_tunnel_verified = $false }
+          $info = [ordered]@{ source_repository = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"; integration_commit = $env:GITHUB_SHA; candidate_tree = $candidateTree; run_id = $env:GITHUB_RUN_ID; installer_sha256 = $hash; signed = $false; release_channel = 'stable'; experimental_native_vless_enabled = $false; working_pc_approved = $false; production_public_profile_configured = $true; premium_verified = $false; runtime_verified = $false; release_approved = $true; operator_host_verified = $false; operator_install_verified = $false; operator_uninstall_verified = $false; operator_premium_config_recognized = $false; operator_awg_tunnel_verified = $false; operator_test_commit = '26b5a3fa0e491e8549534e1e077ca5f6b4458579'; operator_test_installer_sha256 = 'a0b50c77c48a307ad42504ac4168ace3734819ff3272db8463ef0eaf9467de51'; operator_test_fast_startup_passed = $true }
           $probe = Get-Item -LiteralPath deploy/build/client/Release/enhanced_live_routes.exe -ErrorAction Stop
           $info.ifw_version = $env:VOPREN_IFW_VERSION
           $info.ifw_archive_sha256 = $env:VOPREN_IFW_ARCHIVE_SHA256
@@ -637,7 +637,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $info.source_patch_sha256=(Get-FileHash -LiteralPath "$out/source-changes.patch" -Algorithm SHA256).Hash.ToLowerInvariant()
           $info | ConvertTo-Json | Set-Content -Encoding utf8 "$out/build-info.json"
-          Copy-Item ../docs/test-1.0.2.md "$out/READ-ME-FIRST.md"
+          Copy-Item ../docs/stable-1.0.2.md "$out/READ-ME-FIRST.md"
           Copy-Item ../build/stages/stage46/cdn-presets "$out/CDN-presets" -Recurse
           New-Item -ItemType Directory "$out/Routing-Benchmark" | Out-Null
           foreach($file in @('START-BENCHMARK.cmd','Benchmark.ps1','Benchmark-Core.ps1','README-RU.txt')){
@@ -648,12 +648,12 @@ jobs:
           Copy-Item ../build/stages/stage31/browser "$out/browser-companion" -Recurse
           Copy-Item ../installer/diagnostics "$out/maintenance-observer" -Recurse
           Copy-Item ../build/stages/stage16/production-public-profile.json "$out/production-public-profile.json"
-      - name: Upload only the test installer and evidence
+      - name: Upload Stable installer and build evidence
         id: package_artifact
         if: needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: VoPreN-1.0.2-Windows-x64-Test
+          name: VoPreN-1.0.2-Windows-x64-Stable
           path: package-output/
           if-no-files-found: error
           retention-days: 7
@@ -780,10 +780,10 @@ jobs:
             go build -mod=readonly -o ../awg-peer.exe ./cmd/vopren-fixture
             if ($LASTEXITCODE -ne 0) {throw 'AWG peer build failed'}
           } finally {Pop-Location}
-      - name: Download exact Test artifact from this run
+      - name: Download exact Stable artifact from this run
         uses: actions/download-artifact@v4
         with:
-          name: VoPreN-1.0.2-Windows-x64-Test
+          name: VoPreN-1.0.2-Windows-x64-Stable
           path: candidate-package
       - name: Extract exact compiler and validate source patch against package metadata
         shell: pwsh
@@ -825,7 +825,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
           cmake --build overlay-build --config Release
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
-      - name: Test clean install, installed AWG reconnect and domain trial
+      - name: Stable clean install, installed AWG reconnect and domain trial
         timeout-minutes: 16
         shell: pwsh
         env:
@@ -842,7 +842,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: VoPreN-1.0.2-Test-runtime-evidence
+          name: VoPreN-1.0.2-Stable-runtime-evidence
           path: |
             smoke-evidence/*.json
             smoke-evidence/*.txt
@@ -851,3 +851,53 @@ jobs:
             smoke-evidence/enhanced-smoke/*.txt
           if-no-files-found: warn
           retention-days: 7
+
+  publish-stable:
+    name: Publish verified VoPreN 1.0.2 Stable
+    needs: [audit, compile, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check explicit stable release request
+        run: |
+          test "$(sed -n 's/^request=//p' ci/build-request.txt)" = '2027-01-01-102-stable-owner-accepted'
+      - uses: actions/download-artifact@v4
+        with:
+          name: VoPreN-1.0.2-Windows-x64-Stable
+          path: candidate-package
+      - uses: actions/download-artifact@v4
+        with:
+          name: VoPreN-1.0.2-Stable-runtime-evidence
+          path: smoke-evidence
+      - name: Check exact package and smoke receipt
+        env:
+          EXPECTED_ARTIFACT: ${{ needs.compile.outputs.artifact_id }}
+        run: python3 ci/verify-stable-release.py
+      - name: Publish only after verifying all uploaded asset digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          gh release create v1.0.2 release-assets/* --draft --target "$GITHUB_SHA" --title 'VoPreN 1.0.2 Stable' --notes-file release-notes.md
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          rel=[r for r in json.loads(pathlib.Path("releases.json").read_text()) if r["tag_name"]=="v1.0.2"]
+          assert len(rel)==1 and rel[0]["draft"] and not rel[0]["prerelease"], "Draft identity mismatch"
+          expected={p.name:p for p in pathlib.Path("release-assets").iterdir()}
+          assert {a["name"] for a in rel[0]["assets"]}==set(expected), "Release asset inventory mismatch"
+          for a in rel[0]["assets"]:
+              p=expected[a["name"]]
+              with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size and a["digest"]=="sha256:"+digest, "Asset verification failed: "+p.name
+          PY
+          gh release edit v1.0.2 --draft=false --latest
+          gh release view v1.0.2 --json url,tagName,isDraft,isPrerelease
