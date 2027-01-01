@@ -1,7 +1,7 @@
-name: VoPreN 1.0.1 Windows Test
+name: VoPreN 1.0.2 Windows Test
 on:
   push:
-    branches: [fix/windows-tun-fast-startup]
+    branches: [fix/windows-ipv6-route-lifecycle]
     paths:
       - ci/build-request.txt
   workflow_dispatch:
@@ -15,7 +15,6 @@ on:
           - windows
           - domain
           - package
-          - package-smoke-resume
           - rc17-validation
           - smoke-source-check
         default: audit
@@ -23,7 +22,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: vopren-101-test-${{ github.ref }}
+  group: vopren-102-test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   audit:
@@ -38,7 +37,6 @@ jobs:
       compile: ${{ steps.mode.outputs.compile }}
       validation_only: ${{ steps.mode.outputs.validation_only }}
       source_check: ${{ steps.mode.outputs.source_check }}
-      resume_smoke: ${{ steps.mode.outputs.resume_smoke }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -59,7 +57,6 @@ jobs:
           compile=false
           validation_only=false
           source_check=false
-          resume_smoke=false
           case "$REQUEST_MODE" in
             audit) ;;
             smoke-source-check) source_check=true ;;
@@ -67,7 +64,6 @@ jobs:
             windows) compile=true; bulk=true ;;
             domain) domain=true; bulk=true; compile=true ;;
             package) domain=true; bulk=true; compile=true; package=true ;;
-            package-smoke-resume) resume_smoke=true ;;
             rc17-validation) domain=true; bulk=true; compile=true; package=true; validation_only=true ;;
             *) echo "Invalid candidate mode: $REQUEST_MODE"; exit 1 ;;
           esac
@@ -77,30 +73,14 @@ jobs:
           echo "compile=$compile" >> "$GITHUB_OUTPUT"
           echo "validation_only=$validation_only" >> "$GITHUB_OUTPUT"
           echo "source_check=$source_check" >> "$GITHUB_OUTPUT"
-          echo "resume_smoke=$resume_smoke" >> "$GITHUB_OUTPUT"
       - name: Check script and manifest
         run: |
-          python3 -m py_compile prepare.py build/stages/stage2/integrate.py build/stages/stage3/prepare_package.py build/stages/stage4/integrate.py build/stages/stage5/integrate.py build/stages/stage6/integrate.py build/stages/stage8/integrate.py build/stages/stage9/harden_installer.py build/stages/stage12/integrate.py build/stages/stage14/integrate.py build/stages/stage19/integrate_palette.py build/stages/stage21/integrate_brand.py build/stages/stage22/integrate.py build/stages/stage24/integrate.py build/stages/stage24/inventory.py build/stages/stage26/integrate.py build/stages/stage26/inventory.py build/stages/stage31/integrate.py build/stages/stage33/integrate.py build/stages/stage43/integrate.py build/stages/stage45/integrate.py build/stages/stage48/integrate.py build/stages/stage50/integrate.py build/stages/stage52/integrate.py diagnostics/integrate.py
+          python3 -m py_compile prepare.py build/stages/stage2/integrate.py build/stages/stage3/prepare_package.py build/stages/stage4/integrate.py build/stages/stage5/integrate.py build/stages/stage6/integrate.py build/stages/stage8/integrate.py build/stages/stage9/harden_installer.py build/stages/stage12/integrate.py build/stages/stage14/integrate.py build/stages/stage19/integrate_palette.py build/stages/stage21/integrate_brand.py build/stages/stage22/integrate.py build/stages/stage24/integrate.py build/stages/stage24/inventory.py build/stages/stage26/integrate.py build/stages/stage26/inventory.py build/stages/stage31/integrate.py build/stages/stage33/integrate.py build/stages/stage43/integrate.py build/stages/stage45/integrate.py build/stages/stage48/integrate.py build/stages/stage50/integrate.py build/stages/stage52/integrate.py build/stages/stage53/integrate.py tests/check_windows_ipv6.py diagnostics/integrate.py
           python3 -m json.tool manifest.json > /dev/null
       - name: Verify RC8 public production profile
         if: steps.mode.outputs.package == 'true'
         run: python3 build/stages/stage16/verify_profile.py
-      - name: Validate immutable prior package evidence before smoke-only continuation
-        if: steps.mode.outputs.resume_smoke == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin 1118e1326d64dcb5fe9300147694546e8146666a
-          git diff --name-only 1118e1326d64dcb5fe9300147694546e8146666a HEAD | sort > /tmp/vopren-changes
-          printf '%s\n' '.github/workflows/windows-candidate.yml' 'build/stages/stage29/registered-maintenance.ps1' 'build/stages/stage7/installer-smoke.ps1' 'ci/build-request.txt' | sort > /tmp/vopren-allowed
-          diff -u /tmp/vopren-allowed /tmp/vopren-changes
-          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/52999870427 --jq '.head_sha' | grep -Fx '1118e1326d64dcb5fe9300147694546e8146666a'
-          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/52999870427/jobs --jq '[.jobs[] | select(.name == "audit" or .name == "compile") | {name,conclusion}]' | jq -e 'length == 2 and all(.conclusion == "success")'
-          gh api repos/"$GITHUB_REPOSITORY"/actions/artifacts/18344793702 | jq -e '.id == 18344793702 and .name == "VoPreN-1.0.1-Windows-x64-Test" and .expired == false and .workflow_run.id == 52999870427'
-          echo "Reusing exact validated package from run 52999870427, installer SHA-256 6be370766d848ac437f2ef3e2cf2e531d559263053d32d5a49f7923ee020f7e8"
       - name: Verify pinned source integration
-        if: steps.mode.outputs.resume_smoke != 'true'
         run: |
           python3 prepare.py --dest candidate --report integration-report
           cat integration-report/integration.json
@@ -149,6 +129,7 @@ jobs:
           python3 build/stages/stage48/integrate.py candidate
           python3 build/stages/stage50/integrate.py candidate
           python3 build/stages/stage52/integrate.py candidate
+          python3 build/stages/stage53/integrate.py candidate
           test ! -e candidate/client/core/utils/vlessDirectSnapshot.h
           node build/stages/stage31/browser/test.mjs
           node --check build/stages/stage31/browser/popup.mjs
@@ -303,9 +284,12 @@ jobs:
           python build/stages/stage45/integrate.py candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python build/stages/stage48/integrate.py candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python build/stages/stage50/integrate.py candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python build/stages/stage52/integrate.py candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python build/stages/stage53/integrate.py candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path candidate/client/core/utils/vlessDirectSnapshot.h) { throw 'Stage28 must not be included in RC13' }
       - name: Print source integration report
@@ -338,6 +322,8 @@ jobs:
         shell: pwsh
         run: |
           python tests/check_windows_tun.py candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/check_windows_ipv6.py candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify all diagnostics and new dialogs before full compilation
         if: needs.audit.outputs.package == 'true'
@@ -626,9 +612,9 @@ jobs:
         run: |
           $ifw = $env:VOPREN_IFW_ROOT
           if(!$ifw -or $env:VOPREN_IFW_VERSION -cne '4.11.1-0-202612021339' -or !(Test-Path -LiteralPath (Join-Path $ifw 'bin/binarycreator.exe'))){throw 'Modern IFW unavailable; no fallback to 4.7'}
-          $name = 'VoPreN_1.0.1_Test_WINDOWS-X64'
+          $name = 'VoPreN_1.0.2_Test_WINDOWS-X64'
           if(!(Test-Path -LiteralPath $env:VOPREN_IFW_BINARYCREATOR -PathType Leaf) -or !(Test-Path -LiteralPath $env:VOPREN_IFW_INSTALLERBASE -PathType Leaf)){throw 'Verified IFW tools missing'}
-          cpack --config deploy/build/CPackConfig.cmake -G IFW -C Release -B deploy/build -D "QTIFWDIR=$ifw" -D "CPACK_PACKAGE_FILE_NAME=$name" -D "CPACK_IFW_PACKAGE_TITLE=VoPreN 1.0.1 Test" -D "CPACK_IFW_TARGET_DIRECTORY=@ApplicationsDir@/VoPreN" -D "CPACK_IFW_BINARYCREATOR_EXECUTABLE=$env:VOPREN_IFW_BINARYCREATOR" -D "CPACK_IFW_INSTALLERBASE_EXECUTABLE=$env:VOPREN_IFW_INSTALLERBASE" -D "CPACK_IFW_FRAMEWORK_VERSION_FORCED=4.11.1"
+          cpack --config deploy/build/CPackConfig.cmake -G IFW -C Release -B deploy/build -D "QTIFWDIR=$ifw" -D "CPACK_PACKAGE_FILE_NAME=$name" -D "CPACK_IFW_PACKAGE_TITLE=VoPreN 1.0.2 Test" -D "CPACK_IFW_TARGET_DIRECTORY=@ApplicationsDir@/VoPreN" -D "CPACK_IFW_BINARYCREATOR_EXECUTABLE=$env:VOPREN_IFW_BINARYCREATOR" -D "CPACK_IFW_INSTALLERBASE_EXECUTABLE=$env:VOPREN_IFW_INSTALLERBASE" -D "CPACK_IFW_FRAMEWORK_VERSION_FORCED=4.11.1"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-Item -LiteralPath "deploy/build/$name.exe" -ErrorAction Stop
           if ($exe.Length -lt 1MB) { throw 'Installer is unexpectedly small' }
@@ -651,7 +637,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $info.source_patch_sha256=(Get-FileHash -LiteralPath "$out/source-changes.patch" -Algorithm SHA256).Hash.ToLowerInvariant()
           $info | ConvertTo-Json | Set-Content -Encoding utf8 "$out/build-info.json"
-          Copy-Item ../docs/test-1.0.1.md "$out/READ-ME-FIRST.md"
+          Copy-Item ../docs/test-1.0.2.md "$out/READ-ME-FIRST.md"
           Copy-Item ../build/stages/stage46/cdn-presets "$out/CDN-presets" -Recurse
           New-Item -ItemType Directory "$out/Routing-Benchmark" | Out-Null
           foreach($file in @('START-BENCHMARK.cmd','Benchmark.ps1','Benchmark-Core.ps1','README-RU.txt')){
@@ -667,7 +653,7 @@ jobs:
         if: needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: VoPreN-1.0.1-Windows-x64-Test
+          name: VoPreN-1.0.2-Windows-x64-Test
           path: package-output/
           if-no-files-found: error
           retention-days: 7
@@ -715,7 +701,7 @@ jobs:
           }
   smoke:
     needs: [audit, compile]
-    if: ${{ always() && needs.audit.result == 'success' && ((needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true' && needs.compile.result == 'success') || (needs.audit.outputs.resume_smoke == 'true' && needs.compile.result == 'skipped')) }}
+    if: ${{ always() && needs.audit.result == 'success' && needs.audit.outputs.package == 'true' && needs.audit.outputs.validation_only != 'true' && needs.compile.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -795,27 +781,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) {throw 'AWG peer build failed'}
           } finally {Pop-Location}
       - name: Download exact Test artifact from this run
-        if: needs.audit.outputs.resume_smoke != 'true'
         uses: actions/download-artifact@v4
         with:
-          name: VoPreN-1.0.1-Windows-x64-Test
+          name: VoPreN-1.0.2-Windows-x64-Test
           path: candidate-package
-      - name: Download immutable previously compiled Test artifact
-        if: needs.audit.outputs.resume_smoke == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: VoPreN-1.0.1-Windows-x64-Test
-          path: candidate-package
-          run-id: 52999870427
-          github-token: ${{ github.token }}
-      - name: Validate original installer identity before continuation
-        if: needs.audit.outputs.resume_smoke == 'true'
-        shell: pwsh
-        run: |
-          $info=Get-Content candidate-package/build-info.json -Raw | ConvertFrom-Json
-          $actual=(Get-FileHash -LiteralPath candidate-package/VoPreN_1.0.1_Test_WINDOWS-X64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($info.integration_commit -cne '1118e1326d64dcb5fe9300147694546e8146666a' -or [long]$info.run_id -ne 52999870427 -or $actual -cne '6be370766d848ac437f2ef3e2cf2e531d559263053d32d5a49f7923ee020f7e8' -or $info.installer_sha256 -cne $actual) { throw 'Resume artifact identity mismatch' }
-          Write-Host "Previously compiled installer SHA-256: $actual"
       - name: Extract exact compiler and validate source patch against package metadata
         shell: pwsh
         run: |
@@ -860,9 +829,9 @@ jobs:
         timeout-minutes: 16
         shell: pwsh
         env:
-          SMOKE_ARTIFACT_ID: ${{ needs.audit.outputs.resume_smoke == 'true' && '18344793702' || needs.compile.outputs.artifact_id }}
-          SMOKE_PACKAGE_RUN: ${{ needs.audit.outputs.resume_smoke == 'true' && '52999870427' || github.run_id }}
-          SMOKE_PACKAGE_COMMIT: ${{ needs.audit.outputs.resume_smoke == 'true' && '1118e1326d64dcb5fe9300147694546e8146666a' || github.sha }}
+          SMOKE_ARTIFACT_ID: ${{ needs.compile.outputs.artifact_id }}
+          SMOKE_PACKAGE_RUN: ${{ github.run_id }}
+          SMOKE_PACKAGE_COMMIT: ${{ github.sha }}
         run: |
           $env:VOPREN_TEST_SERVICE_CRASH='0'
           $env:VOPREN_FINAL_ROUTING_TRIAL='1'
@@ -873,7 +842,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: VoPreN-1.0.1-Test-runtime-evidence
+          name: VoPreN-1.0.2-Test-runtime-evidence
           path: |
             smoke-evidence/*.json
             smoke-evidence/*.txt

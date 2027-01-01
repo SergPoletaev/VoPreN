@@ -1,0 +1,73 @@
+// Extracted production IpcServer methods; only dependencies are doubles.
+#include <iostream>
+#include <cassert>
+#include <cstdint>
+#include <string>
+#include <vector>
+using qint64=long long;
+using DWORD=unsigned long;
+constexpr DWORD NO_ERROR=0,ERROR_GEN_FAILURE=31;
+static unsigned long long GetTickCount64(){return 10;}
+namespace vopren { void connectionTrace(const char*,DWORD,unsigned long long){} }
+struct QLocalSocket {enum State{UnconnectedState,ConnectedState};State s=ConnectedState;State state()const{return s;}};
+struct Ptr {QLocalSocket* p=nullptr;bool isNull()const{return !p;}QLocalSocket* operator->()const{return p;}};
+static std::vector<std::string> events;
+static bool dnsOk=true,ipv4Ok=true,ipv6Ok=true,tunOk=true,engineOk=true,barrierOk=true;
+struct Process {bool stopOwnedTun(){events.push_back("tun");return tunOk;}};
+struct Owner {Ptr ownerSocket;Process* ipcProcess;};
+struct Map {
+    Owner owner{};bool present=false;
+    struct Iter {const Owner* p;bool operator==(const Iter& b)const{return p==b.p;}const Owner* operator->()const{return p;}};
+    Iter find(int id){return {present && id==77?&owner:nullptr};}
+    Iter end(){return {nullptr};}
+};
+struct Xray {
+    qint64 token=0;
+    static Xray& getInstance(){static Xray v;return v;}
+    qint64 currentToken(){return token;}
+    bool stop(qint64 t){if(t!=token && token)return false;events.push_back("engine");if(engineOk)token=0;return engineOk;}
+};
+struct Router {
+    static bool restoreResolvers(){events.push_back("dns");return dnsOk;}
+    static bool StartRoutingIpv6(){events.push_back("ipv6");return ipv6Ok;}
+};
+struct RouterWin {
+    static RouterWin& Instance(){static RouterWin i;return i;}
+    bool endXrayRouting(){events.push_back("ipv4");return ipv4Ok;}
+};
+struct KillSwitch {
+    static KillSwitch* instance(){static KillSwitch s;return &s;}
+    bool disableAllTraffic(){events.push_back("block");return barrierOk;}
+    bool disableKillSwitch(){events.push_back("normal-disconnect-policy");return true;}
+};
+struct IpcServer {
+    qint64 m_vpnToken=7;
+    int m_vpnProcessId=77;
+    bool m_vpnProtected=true,m_cleanupPending=false;
+    Map m_processes;
+    bool admitXrayStart();
+    bool finishVpnSession(qint64 token,bool unexpected);
+};
+// SESSION_METHODS
+static Process child;
+static QLocalSocket socket;
+static IpcServer fresh(bool owner=true,bool protectedVpn=true) {
+    events.clear();dnsOk=ipv4Ok=ipv6Ok=tunOk=engineOk=barrierOk=true;
+    Xray::getInstance().token=7;socket.s=QLocalSocket::ConnectedState;
+    IpcServer s;s.m_vpnProtected=protectedVpn;s.m_processes.present=owner;
+    s.m_processes.owner={Ptr{&socket},&child};return s;
+}
+static bool has(const std::string& needle){for(auto& e:events)if(e==needle)return true;return false;}
+int main(){
+    {auto s=fresh();assert(!s.admitXrayStart() && events.empty());}
+    {auto s=fresh();assert(s.finishVpnSession(6,true) && events.empty() && s.m_vpnToken==7);}
+    {auto s=fresh();Xray::getInstance().token=8;assert(!s.finishVpnSession(7,true) && events.empty());}
+    {auto s=fresh();assert(s.finishVpnSession(7,false));assert(events.front()=="block" && events.back()=="normal-disconnect-policy" && has("tun") && has("dns") && has("ipv4") && has("ipv6") && has("engine"));assert(!s.m_vpnToken);events.clear();assert(s.finishVpnSession(7,false) && events.empty());}
+    {auto s=fresh(false);assert(s.admitXrayStart() && !s.m_vpnToken);assert(events.front()=="block" && !has("normal-disconnect-policy"));}
+    {auto s=fresh();socket.s=QLocalSocket::UnconnectedState;assert(s.admitXrayStart() && !s.m_vpnToken && has("tun"));}
+    {auto s=fresh();dnsOk=false;assert(!s.finishVpnSession(7,false) && s.m_cleanupPending && s.m_vpnToken==7 && !has("normal-disconnect-policy"));dnsOk=true;assert(s.admitXrayStart() && !s.m_vpnToken);}
+    {auto s=fresh();engineOk=false;assert(!s.finishVpnSession(7,true) && s.m_vpnToken==7);engineOk=true;assert(s.admitXrayStart());}
+    {auto s=fresh();barrierOk=false;assert(!s.finishVpnSession(7,true) && events.size()==1 && events[0]=="block");}
+    {auto s=fresh(true,false);assert(s.finishVpnSession(7,false) && !has("block") && has("normal-disconnect-policy"));}
+    std::cout<<"10 production-method Xray owner/cleanup scenarios PASS (doubles)\n";
+}

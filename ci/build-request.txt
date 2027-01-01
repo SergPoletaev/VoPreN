@@ -1,2 +1,2 @@
-request=2026-12-31-101-registry-smoke-only
-mode=package-smoke-resume
+request=2027-01-01-102-ipv6-lifecycle-package
+mode=package

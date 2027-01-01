@@ -226,8 +226,8 @@ void AppSplitTunnelingUiController::toggleSplitTunneling(bool enabled)""")
     a=read(p)
     a,n=re.subn(r"(set\(CPACK_IFW_PACKAGE_NAME\s+)AmneziaVPN(\))",r"\g<1>VoPreN\2",a)
     if n!=1: raise RuntimeError("IFW Name anchor")
-    a=a.replace("set(CPACK_PACKAGE_VERSION           "+chr(36)+"{AMNEZIAVPN_VERSION})","set(CPACK_PACKAGE_VERSION           1.0.1)")
-    a=a.replace("    VERSION "+chr(36)+"{AMNEZIAVPN_VERSION}","    VERSION 1.0.1")
+    a=a.replace("set(CPACK_PACKAGE_VERSION           "+chr(36)+"{AMNEZIAVPN_VERSION})","set(CPACK_PACKAGE_VERSION           1.0.2)")
+    a=a.replace("    VERSION "+chr(36)+"{AMNEZIAVPN_VERSION}","    VERSION 1.0.2")
     # Preserve tested path; migrate physical service/exe identities only with
     # separate compatibility/rollback validation. IFW app icon is brand-specific.
     a=a.replace("set(CPACK_IFW_PACKAGE_TITLE", "set(CPACK_IFW_PACKAGE_ICON "+chr(36)+"{CMAKE_SOURCE_DIR}/client/images/app.ico)\nset(CPACK_IFW_PACKAGE_TITLE",1)
