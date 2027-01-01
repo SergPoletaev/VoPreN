@@ -1,0 +1,113 @@
+name: Finalize exact VoPreN 1.0.2 Stable artifact
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/finalize-v1.0.2.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vopren-finalize-v1.0.2
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    env:
+      SOURCE_RUN: '53146705944'
+      SOURCE_COMMIT: '710c3367698930f2ebacd95a49ee8e6103a2bbf6'
+      INSTALLER_ARTIFACT: '18405324550'
+      EVIDENCE_ARTIFACT: '18405608127'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: '710c3367698930f2ebacd95a49ee8e6103a2bbf6'
+      - name: Verify completed source run and exact functional successes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > source-run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/jobs?per_page=100" > source-jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > source-artifacts.json
+          python3 - <<'PY'
+          import json, os, pathlib
+          def read(p): return json.loads(pathlib.Path(p).read_text())
+          run=read("source-run.json")
+          assert str(run["id"])==os.environ["SOURCE_RUN"] and run["head_sha"]==os.environ["SOURCE_COMMIT"] and run["head_branch"]=="main"
+          assert run["status"]=="completed" and run["conclusion"]=="cancelled"
+          jobs={j["name"]:j for j in read("source-jobs.json")["jobs"]}
+          for name in ("audit","compile"):
+              assert jobs[name]["status"]=="completed" and jobs[name]["conclusion"]=="success", name
+          smoke=jobs["smoke"]
+          assert smoke["id"]==164585505299 and smoke["status"]=="completed" and smoke["conclusion"]=="cancelled"
+          steps={s["name"]:s for s in smoke["steps"]}
+          for name in ("Stable clean install, installed AWG reconnect and domain trial","Upload runtime smoke evidence"):
+              assert steps[name]["status"]=="completed" and steps[name]["conclusion"]=="success",name
+          assert all(s["conclusion"]=="success" for s in smoke["steps"] if s["number"]<=15)
+          assert steps["Post Run actions/setup-python@v6"]["conclusion"] in (None,"cancelled","failure")
+          assert not any(s["conclusion"]=="failure" for s in smoke["steps"] if s["number"]<=15)
+          a={str(x["id"]):x for x in read("source-artifacts.json")["artifacts"]}
+          for aid,name,digest in ((os.environ["INSTALLER_ARTIFACT"],"VoPreN-1.0.2-Windows-x64-Stable","e7c699ca86359fe8e84f99a415020664cc8578b828a4a2b5dc9a59edaa5e04c0"),(os.environ["EVIDENCE_ARTIFACT"],"VoPreN-1.0.2-Stable-runtime-evidence","6418dcd3c505e5b0337268037642ce4610ec0778f459fbe4ee8a323cf4c8dede")):
+              x=a[aid]
+              assert not x["expired"] and x["name"]==name and x["digest"]=="sha256:"+digest
+              assert str(x["workflow_run"]["id"])==os.environ["SOURCE_RUN"] and x["workflow_run"]["head_sha"]==os.environ["SOURCE_COMMIT"]
+          print("Exact audit, compile, functional smoke and artifact identities proven; post-run cancellation preserved.")
+          PY
+      - name: Download exact immutable ZIPs and verify GitHub digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$INSTALLER_ARTIFACT/zip" -o package.zip
+          curl --fail --silent --show-error --location --max-time 90 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$EVIDENCE_ARTIFACT/zip" -o evidence.zip
+          echo 'e7c699ca86359fe8e84f99a415020664cc8578b828a4a2b5dc9a59edaa5e04c0  package.zip' | sha256sum -c -
+          echo '6418dcd3c505e5b0337268037642ce4610ec0778f459fbe4ee8a323cf4c8dede  evidence.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import pathlib, zipfile
+          for archive,dest in (("package.zip","candidate-package"),("evidence.zip","smoke-evidence")):
+              d=pathlib.Path(dest)
+              d.mkdir()
+              with zipfile.ZipFile(archive) as z:
+                  for name in z.namelist():
+                      assert pathlib.PurePosixPath(name).is_absolute() is False and ".." not in pathlib.PurePosixPath(name).parts
+                  z.extractall(d)
+          PY
+      - name: Reuse exact stable release receipt gate and record post-run cancellation
+        run: |
+          set -euo pipefail
+          env GITHUB_RUN_ID="$SOURCE_RUN" GITHUB_SHA="$SOURCE_COMMIT" EXPECTED_ARTIFACT="$INSTALLER_ARTIFACT" python3 ci/verify-stable-release.py
+          python3 - <<'PY'
+          import json,pathlib,os
+          p=pathlib.Path("release-assets/release-verification.json")
+          r=json.loads(p.read_text())
+          r.update(build_run_conclusion="cancelled", functional_smoke_step_conclusion="success", evidence_upload_conclusion="success", incomplete_post_run_step="Post Run actions/setup-python@v6", publication_run_id=os.environ["GITHUB_RUN_ID"], original_package_zip_sha256="e7c699ca86359fe8e84f99a415020664cc8578b828a4a2b5dc9a59edaa5e04c0",original_smoke_zip_sha256="6418dcd3c505e5b0337268037642ce4610ec0778f459fbe4ee8a323cf4c8dede")
+          p.write_text(json.dumps(r,indent=2)+"\n")
+          with open("release-notes.md","a",encoding="utf-8") as f:
+              f.write("\n### CI status / Статус CI\n\nThe Stable source run 53146705944 completed audit, compile, functional smoke and evidence upload successfully, then was cancelled during the service post-run setup-python step. Publication reuses the exact verified artifacts without rebuilding. The source tag refers to the exact build commit.\n\nВ Stable-прогоне 53146705944 аудит, сборка, функциональная проверка и загрузка доказательств успешны; общий прогон отменён на служебном шаге post-run setup-python. Опубликованы точно эти проверенные байты без пересборки.\n")
+          PY
+      - name: Publish verified assets and preserve previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v1.0.2 release-assets/* --draft --target "$SOURCE_COMMIT" --title 'VoPreN 1.0.2 Stable' --notes-file release-notes.md
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          rel=[r for r in json.loads(pathlib.Path("releases.json").read_text()) if r["tag_name"]=="v1.0.2"]
+          assert len(rel)==1 and rel[0]["draft"] and not rel[0]["prerelease"], "Draft identity mismatch"
+          expected={p.name:p for p in pathlib.Path("release-assets").iterdir()}
+          assert {a["name"] for a in rel[0]["assets"]}==set(expected), "Release asset inventory mismatch"
+          for a in rel[0]["assets"]:
+              p=expected[a["name"]]
+              with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size and a["digest"]=="sha256:"+digest, "Asset verification failed: "+p.name
+          PY
+          gh release edit v1.0.2 --draft=false --latest
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v1.0.2" --jq '.object.sha')" = "$SOURCE_COMMIT"
+          gh release view v1.0.2 --json url,tagName,isDraft,isPrerelease
